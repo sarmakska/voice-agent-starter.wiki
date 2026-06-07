@@ -48,7 +48,7 @@ stateDiagram-v2
 | `apps/server/src/index.ts` | Fastify server, `/health` and `/voice` WebSocket, message dispatch |
 | `apps/server/src/pipeline/orchestrator.ts` | Duplex state machine, barge-in, function-call passthrough |
 | `apps/server/src/pipeline/tools.ts` | Tool registry and default tools |
-| `apps/server/src/pipeline/vad.ts` | RMS-threshold voice activity detection |
+| `apps/server/src/pipeline/vad.ts` | Stateful VAD with hysteresis and hangover, plus the stateless RMS primitive |
 | `apps/server/src/adapters/audio.ts` | PCM/WAV conversion and sentence splitting |
 | `apps/server/src/adapters/llm/sse.ts` | OpenAI-compatible SSE reader and wire mapping |
 | `apps/server/src/adapters/stt/*.ts` | Streaming STT adapters (Whisper.cpp, Deepgram, OpenAI Whisper) |
@@ -81,9 +81,18 @@ interface TtsAdapter {
 }
 ```
 
+## Voice activity detection
+
+The per-session detector lives in `vad.ts`. There are two layers. `frameRms` (and the convenience `detectVoice`) is the stateless energy primitive: root-mean-square of a PCM16 frame against a threshold, exact and side-effect free. `Vad` is the stateful detector the orchestrator actually runs, and it adds the two techniques a single energy gate is missing for full-duplex use:
+
+- **Hysteresis.** The enter threshold (default `0.025`) is higher than the exit threshold (default `0.015`). Energy that hovers near one boundary cannot rattle the state back and forth frame by frame: once speaking, the level only has to stay above the lower exit threshold to sustain.
+- **Hangover.** A run of confirming frames is required before the decision flips: `speechFrames` frames above enter to declare speech, `hangoverFrames` frames below exit to declare silence. A lone loud transient (a door, a keyboard tap) never declares speech, and a brief intra-word dip never ends the utterance.
+
+The orchestrator constructs one `Vad` per session with `speechFrames: 1` for a fast onset, leaving the hangover (default 3 frames) to absorb transients during output. Tune any of the four parameters through the orchestrator's `vad` option. Eight unit tests pin the onset run, transient rejection, the hangover hold, the hysteresis band, and the threshold-ordering guard.
+
 ## Barge-in
 
-If the VAD detects speech while the machine is in THINK or SPEAK, the orchestrator aborts both the LLM and TTS `AbortController`s, resets the STT and TTS adapters, emits a `barge-in` control message, and drops to LISTEN. The abort propagates through the `fetch` body reader and every `for await` loop, so no orphaned stream keeps talking over the user. This path is covered by an end-to-end test that interrupts a long-running turn mid-stream and asserts the machine returns to LISTEN.
+If the VAD confirms speech while the machine is in THINK or SPEAK, the orchestrator aborts both the LLM and TTS `AbortController`s, resets the STT and TTS adapters, emits a `barge-in` control message, and drops to LISTEN. The abort propagates through the `fetch` body reader and every `for await` loop, so no orphaned stream keeps talking over the user. Confirmation is the point: because the VAD requires sustained energy rather than a single frame, room noise during output does not abort the turn, while a real interruption still cuts in within a frame or two. This path is covered by an end-to-end test that interrupts a long-running turn mid-stream and asserts the machine returns to LISTEN.
 
 ## Function-call passthrough
 

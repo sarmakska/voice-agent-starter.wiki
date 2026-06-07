@@ -15,7 +15,7 @@ Built by [Sarma Linux](https://sarmalinux.com). MIT licence.
 One voice session maps to one `Orchestrator` instance, created when the browser opens the `/voice` WebSocket and disposed when it closes. The orchestrator owns a four-state machine and never blocks: every provider call is a stream consumed with `for await`, and every cancellable operation is wrapped in an `AbortController`.
 
 1. **Capture.** The browser runs the microphone through an `AudioContext` resampled to 16kHz mono, converts each frame to PCM16, base64-encodes it, and sends it as a `{ type: 'audio', payload }` message. The orchestrator is transport-agnostic, so terminating over a mediasoup or LiveKit SFU is a swap at the edge that the pipeline never sees.
-2. **Detect.** Each frame runs through the RMS-threshold VAD in `vad.ts`. When energy crosses the threshold the machine moves IDLE to LISTEN.
+2. **Detect.** Each frame runs through the stateful VAD in `vad.ts`, which uses hysteresis and a hangover so transients do not flip the decision. When speech is confirmed the machine moves IDLE to LISTEN.
 3. **Transcribe.** While in LISTEN, voice frames feed the selected STT adapter for live partials. Trailing silence past a frame threshold flushes the adapter for a final transcript, which triggers the move to THINK.
 4. **Think.** The final transcript is appended to the conversation and streamed to the LLM adapter with the registered tools advertised. The first token flips the machine to SPEAK and is fed straight into TTS, so audio starts before the completion finishes.
 5. **Speak.** The TTS adapter synthesises sentence by sentence and the orchestrator streams PCM chunks back to the client. When the turn drains, the machine returns to IDLE.
@@ -76,18 +76,32 @@ Create `apps/server/src/adapters/llm/<provider>.ts` exporting a factory that ret
 
 ### Tighten the VAD for a noisy room
 
-The default detector in `vad.ts` is a plain RMS threshold (`RMS_THRESHOLD = 0.02`). Raise it for noisy environments or, for real workloads, replace `detectVoice` with a call into silero-vad-onnx. The function signature stays `(Buffer) => boolean`, so the orchestrator is unaffected and the existing smoke test still guards the contract.
+The detector in `vad.ts` is a stateful `Vad` with hysteresis (separate enter and exit thresholds) and a hangover (a run of confirming frames before the decision flips). Tune it per session through the orchestrator's `vad` option without touching `vad.ts`:
+
+```ts
+new Orchestrator({
+  vad: {
+    enterThreshold: 0.04, // raise to ignore a louder room
+    exitThreshold: 0.02,  // must stay at or below enterThreshold
+    speechFrames: 2,      // require two loud frames before speech onset
+    hangoverFrames: 5,    // hold through longer pauses before ending the turn
+  },
+})
+```
+
+Raise `enterThreshold` for a noisy room, raise `hangoverFrames` if the agent cuts speakers off mid-sentence, and lower `speechFrames` for the fastest possible onset. For real workloads, swap the `frameRms` energy term for a call into silero-vad-onnx and keep the hysteresis and hangover layer on top. The unit tests pin the contract either way.
 
 ## Troubleshooting
 
 | Symptom | Likely cause | Fix |
 |---|---|---|
-| Browser never leaves IDLE | Microphone permission denied, or input level below the RMS threshold | Check site permissions for `localhost:3000`; lower `RMS_THRESHOLD` in `vad.ts` to confirm the path |
+| Browser never leaves IDLE | Microphone permission denied, or input level below the VAD enter threshold | Check site permissions for `localhost:3000`; lower the `vad.enterThreshold` passed to the orchestrator to confirm the path |
 | WebSocket fails to connect | Server not listening on `:3001` | Check the `pnpm dev` logs; confirm `NEXT_PUBLIC_SERVER_URL` matches the server port |
 | Transcripts but no audio | TTS server unreachable or provider key missing | Confirm `OPENTTS_URL` points at a running OpenTTS server, or set the key for the provider named in `TTS_PROVIDER` |
 | No transcripts at all | Whisper.cpp server unreachable, or no STT key set | Confirm `WHISPERCPP_URL` points at a running whisper-server, or set `DEEPGRAM_API_KEY` / `OPENAI_API_KEY` for the alternative adapters |
 | LLM only returns a configuration message | `GROQ_API_KEY` (or the selected provider key) unset | Set the key; the adapter yields a configuration token instead of streaming when no key is present |
-| Agent talks over me when I interrupt | Barge-in not firing because the VAD is not detecting your interruption | Confirm input frames are reaching the server; lower the RMS threshold so mid-output speech is caught |
+| Agent talks over me when I interrupt | Barge-in not firing because the VAD is not confirming your interruption | Confirm input frames are reaching the server; lower `vad.enterThreshold` or `vad.speechFrames` so mid-output speech is caught faster |
+| Agent cuts me off mid-sentence | Hangover too short for your speaking pace | Raise `vad.hangoverFrames` so brief pauses do not end the utterance |
 | Tool is never called | Tool not registered, or the model did not choose to call it | Confirm the tool is in the registry passed to the orchestrator; check `/health` and the server logs for the advertised tools |
 | `pnpm dev` warns about peer dependencies | Next 15 lists an older React peer range against React 19 | Safe to ignore; the build and runtime are verified against React 19 |
 | CI fails on `pnpm install --frozen-lockfile` | `pnpm-lock.yaml` out of sync with a manifest change | Run `pnpm install` locally and commit the updated lockfile |
